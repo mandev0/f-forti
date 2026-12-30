@@ -1,6 +1,6 @@
-// fvpn-cli brings up a FortiGate SSL-VPN tunnel into an in-process TCP/IP
+// fvpn-cli brings up a FortiGate SSL-VPN or (with -ipsec) IPsec tunnel into an in-process TCP/IP
 // stack (gVisor netstack). It changes nothing on the host: no adapter, no
-// routes, no DNS, no admin rights. Use it to verify the tunnel/PPP layer:
+// routes, no DNS, no admin rights. Use it to verify the tunnel layer:
 // resolve names and open TCP connections through the VPN, or run a loopback
 // SOCKS5 proxy for manual tests (curl --socks5-hostname ...).
 package main
@@ -23,6 +23,7 @@ import (
 
 	"f-forti/internal/cliauth"
 	"f-forti/internal/forti"
+	"f-forti/internal/ike"
 	"f-forti/internal/ppp"
 	"f-forti/internal/socks5"
 	"f-forti/internal/tunnel"
@@ -42,7 +43,13 @@ func main() {
 	pin := flag.String("trusted-cert", "", "server certificate SHA-256 fingerprint")
 	debug := flag.Bool("debug", false, "HTTP and PPP details")
 	socks := flag.String("socks", "", "after the tests, serve SOCKS5 on this loopback address (e.g. 127.0.0.1:1080)")
-	echo := flag.Duration("echo", 30*time.Second, "LCP echo interval when idle (0 = off)")
+	echo := flag.Duration("echo", 30*time.Second, "probe the gateway after this much silence (0 = off)")
+	ipsec := flag.Bool("ipsec", false, "use IPsec (IKEv2, pre-shared key + EAP) instead of SSL-VPN")
+	localID := flag.String("local-id", "", "with -ipsec: local ID, if your administrator gave you one")
+	wait := flag.Duration("wait", 2*time.Minute, "with -ipsec: how long to wait for the sign-in, including a push approval")
+	phase1 := flag.String("phase1", "", "with -ipsec: ENCRYPTION/HASH/DH[/SECONDS], e.g. aes256/sha256/21 (default: automatic)")
+	phase2 := flag.String("phase2", "", "with -ipsec: same for phase 2; DH \"none\" turns PFS off")
+	rekey := flag.Duration("rekey", 0, "with -ipsec: tunnel key lifetime, to test key renewal (0 = 12h)")
 	flag.Var(&resolves, "resolve", "name to resolve via tunnel DNS (repeatable)")
 	flag.Var(&tcps, "tcp", "TCP connect test through the tunnel host:port (repeatable)")
 	flag.Var(&pings, "ping", "IP to ping through the tunnel (repeatable)")
@@ -56,6 +63,23 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 
+	in := bufio.NewReader(os.Stdin)
+	t := tests{resolves: resolves, tcps: tcps, pings: pings, socks: *socks}
+	if *ipsec {
+		link, res, err := ipsecUp(ctx, in, ipsecOptions{server: *server, localID: *localID, user: *user, wait: *wait, phase1: *phase1, phase2: *phase2,
+			link: ike.LinkConfig{DPD: *echo, Logf: log.Printf, ChildLife: *rekey, IKELife: *rekey * 2}})
+		check(err)
+		defer link.Close()
+		log.Printf("tunnel up: IP %s, DNS %v, %d routes, MTU %d", res.Address, res.DNS, len(res.Subnets), ike.MTU)
+		for _, a := range res.DNS {
+			if !routed(res.Subnets, a) {
+				log.Printf("note: DNS server %s is outside the split-tunnel networks", a)
+			}
+		}
+		t.run(ctx, link, res.Address, res.DNS, ike.MTU)
+		return
+	}
+
 	cfg := forti.Config{Server: *server, Realm: *realm, TrustedCert: *pin}
 	if *debug {
 		cfg.Debug = os.Stderr
@@ -63,7 +87,6 @@ func main() {
 	c, err := forti.New(cfg)
 	check(err)
 
-	in := bufio.NewReader(os.Stdin)
 	if _, err := cliauth.Login(ctx, c, in, *user); err != nil {
 		var ce *forti.CertError
 		if errors.As(err, &ce) {
@@ -125,7 +148,17 @@ func main() {
 	if mtu > 1500 || mtu < 576 {
 		mtu = 1400
 	}
-	dev, tnet, err := netstack.CreateNetTUN([]netip.Addr{info.LocalIP}, dns, mtu)
+	t.run(ctx, link, info.LocalIP, dns, mtu)
+}
+
+// tests are the checks to run through an established tunnel.
+type tests struct {
+	resolves, tcps, pings []string
+	socks                 string
+}
+
+func (t tests) run(ctx context.Context, link vpn.Link, ip netip.Addr, dns []netip.Addr, mtu int) {
+	dev, tnet, err := netstack.CreateNetTUN([]netip.Addr{ip}, dns, mtu)
 	if err != nil {
 		log.Printf("netstack: %v", err)
 		return
@@ -138,7 +171,7 @@ func main() {
 	go func() { bridgeErr <- vpn.Bridge(bctx, dev, link) }()
 
 	failed := 0
-	for _, name := range resolves {
+	for _, name := range t.resolves {
 		rctx, rc := context.WithTimeout(ctx, 10*time.Second)
 		t0 := time.Now()
 		addrs, err := tnet.LookupContextHost(rctx, name)
@@ -150,7 +183,7 @@ func main() {
 			log.Printf("resolve %s: %v (%s)", name, addrs, time.Since(t0).Round(time.Millisecond))
 		}
 	}
-	for _, target := range tcps {
+	for _, target := range t.tcps {
 		dctx, dc := context.WithTimeout(ctx, 10*time.Second)
 		t0 := time.Now()
 		cn, err := tnet.DialContext(dctx, "tcp", target)
@@ -163,7 +196,7 @@ func main() {
 		log.Printf("tcp %s: connected (%s)", target, time.Since(t0).Round(time.Millisecond))
 		cn.Close()
 	}
-	for _, ip := range pings {
+	for _, ip := range t.pings {
 		rtt, err := ping(tnet, ip)
 		if err != nil {
 			failed++
@@ -173,10 +206,10 @@ func main() {
 		}
 	}
 
-	if *socks != "" {
-		log.Printf("SOCKS5 listening on %s. Example: curl --socks5-hostname %s https://internal-host/  (Ctrl+C to exit)", *socks, *socks)
+	if t.socks != "" {
+		log.Printf("SOCKS5 listening on %s. Example: curl --socks5-hostname %s https://internal-host/  (Ctrl+C to exit)", t.socks, t.socks)
 		go func() {
-			if err := socks5.Serve(bctx, *socks, tnet.DialContext, log.Printf); err != nil {
+			if err := socks5.Serve(bctx, t.socks, tnet.DialContext, log.Printf); err != nil {
 				log.Printf("socks: %v", err)
 				bcancel()
 			}

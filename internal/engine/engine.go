@@ -1,5 +1,5 @@
 // Package engine is the connection state machine of the service:
-// login → (2FA) → tunnel → PPP → network plan → OS network → bridge, and the
+// login → (2FA) → tunnel → PPP (or IKE sign-in → ESP) → network plan → OS network → bridge, and the
 // reverse on disconnect or failure. It is OS independent; the OS network
 // backend is injected.
 package engine
@@ -22,6 +22,7 @@ import (
 
 	"f-forti/internal/config"
 	"f-forti/internal/forti"
+	"f-forti/internal/ike"
 	"f-forti/internal/ipc"
 	"f-forti/internal/netcfg"
 	"f-forti/internal/ppp"
@@ -44,6 +45,19 @@ type Options struct {
 	Echo     time.Duration // LCP echo after silence; 0 = off
 	Pending  time.Duration // how long a 2FA prompt stays valid
 	LoginTTL time.Duration // timeout for one login/2FA HTTP exchange
+	PushTTL  time.Duration // timeout for an IPsec sign-in, including an MFA push
+
+	// Protect and Unprotect encrypt pre-shared keys for the profile file;
+	// nil disables IPsec profiles.
+	Protect, Unprotect func(string) (string, error)
+	// DialIPsec is ike.Connect; tests replace it.
+	DialIPsec func(context.Context, ike.Config, ike.Credentials, ike.LinkConfig, func(string)) (IPsecLink, *ike.Result, error)
+}
+
+// IPsecLink is an established IPsec tunnel.
+type IPsecLink interface {
+	vpn.Link
+	Peer() netip.Addr
 }
 
 // Engine is safe for concurrent use.
@@ -59,7 +73,7 @@ type Engine struct {
 	profile  *config.Profile
 	cancel   context.CancelFunc
 	sessDone chan struct{}
-	link     *ppp.Link
+	link     vpn.Link
 	userStop bool
 }
 
@@ -73,6 +87,18 @@ func New(opt Options) *Engine {
 	}
 	if opt.LoginTTL == 0 {
 		opt.LoginTTL = 90 * time.Second
+	}
+	if opt.PushTTL == 0 {
+		opt.PushTTL = 2 * time.Minute
+	}
+	if opt.DialIPsec == nil {
+		opt.DialIPsec = func(ctx context.Context, c ike.Config, cr ike.Credentials, lc ike.LinkConfig, ev func(string)) (IPsecLink, *ike.Result, error) {
+			l, r, err := ike.Connect(ctx, c, cr, lc, ev)
+			if err != nil {
+				return nil, nil, err // not a typed nil
+			}
+			return l, r, nil
+		}
 	}
 	return &Engine{opt: opt, st: ipc.Status{State: ipc.StateIdle}}
 }
@@ -90,7 +116,8 @@ func (e *Engine) Handle(r ipc.Request) ipc.Response {
 		}
 		var out []ipc.ProfileInfo
 		for _, p := range cfg.Profiles {
-			out = append(out, ipc.ProfileInfo{ID: p.ID, Name: p.Name, Server: p.Server, Realm: p.Realm, TrustedCert: p.TrustedCert})
+			out = append(out, ipc.ProfileInfo{ID: p.ID, Name: p.Name, Server: p.Server, Realm: p.Realm, TrustedCert: p.TrustedCert,
+				Type: p.Type, LocalID: p.LocalID, Phase1: p.Phase1, Phase2: p.Phase2, HasPSK: p.PSK != ""})
 		}
 		return ipc.Response{OK: true, Profiles: out, Locked: cfg.LockProfiles || e.opt.Save == nil}
 	case ipc.OpProfileSet:
@@ -145,8 +172,9 @@ func (e *Engine) busy() bool {
 	return true
 }
 
-// Connect starts a session. It returns once the password step is done:
-// state is then need_2fa, connecting, or error.
+// Connect starts a session. For SSL-VPN it returns once the password step is
+// done: state is then need_2fa, connecting, or error. For IPsec it returns at
+// once, because the sign-in may wait for an MFA push.
 func (e *Engine) Connect(profileID, user, pass string) error {
 	cfg, err := e.opt.Config()
 	if err != nil {
@@ -157,6 +185,9 @@ func (e *Engine) Connect(profileID, user, pass string) error {
 		return fmt.Errorf("profile not found: %s", profileID)
 	}
 	prof := *p
+	if prof.Type == config.TypeIPsec {
+		return e.connectIPsec(prof, user, pass)
+	}
 
 	e.mu.Lock()
 	if e.busy() {
@@ -244,12 +275,144 @@ func (e *Engine) afterAuth(c *forti.Client, ch *forti.Challenge, err error) erro
 	}
 	e.opt.Logf("authenticated")
 	e.st.Message = "Setting up tunnel"
+	prof := *e.profile
+	e.startLocked(session{
+		setup: func(ctx context.Context, step func(string)) (*established, error) {
+			return e.setupSSL(ctx, c, prof, step)
+		},
+		logout: func() {
+			lctx, lc := context.WithTimeout(context.Background(), 5*time.Second)
+			defer lc()
+			if err := c.Logout(lctx); err != nil {
+				e.opt.Logf("logout: %v", err)
+			}
+		},
+	})
+	return nil
+}
+
+// session is one connection attempt after its credentials are known.
+type session struct {
+	setup  func(ctx context.Context, step func(string)) (*established, error)
+	logout func() // always called at the end; may be nil
+}
+
+// established is a tunnel that is ready to carry packets.
+type established struct {
+	link vpn.Link
+	plan *netcfg.Config
+	ttl  time.Duration // until the gateway ends the session; 0 = unknown
+}
+
+func (e *Engine) startLocked(s session) {
 	ctx, cancel := context.WithCancel(context.Background())
 	e.cancel = cancel
 	e.sessDone = make(chan struct{})
 	e.userStop = false
-	go e.run(ctx, c, *e.profile, e.sessDone)
+	go e.run(ctx, s, e.sessDone)
+}
+
+func (e *Engine) connectIPsec(prof config.Profile, user, pass string) error {
+	if e.opt.Unprotect == nil {
+		return errors.New("IPsec is not available in this installation")
+	}
+	cfg, err := ike.ParseServer(prof.Server)
+	if err != nil {
+		return err
+	}
+	cfg.LocalID, cfg.Phase1, cfg.Phase2 = prof.LocalID, prof.Phase1, prof.Phase2
+	psk, err := e.opt.Unprotect(prof.PSK)
+	if err != nil {
+		e.opt.Logf("pre-shared key of %s: %v", prof.ID, err)
+		return errors.New("The stored pre-shared key cannot be read. Edit the profile and enter it again")
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.busy() {
+		return fmt.Errorf("busy: %s", e.st.State)
+	}
+	e.client, e.profile, e.chal = nil, &prof, nil
+	e.st = ipc.Status{State: ipc.StateConnecting, Profile: prof.ID, Username: user, Message: "Signing in"}
+	e.opt.Logf("connect: IPsec profile %s, user %s, server %s", prof.ID, user, prof.Server)
+	cr := ike.Credentials{PSK: psk, User: user, Password: pass}
+	e.startLocked(session{setup: func(ctx context.Context, step func(string)) (*established, error) {
+		return e.setupIPsec(ctx, cfg, cr, prof, step)
+	}})
 	return nil
+}
+
+func (e *Engine) setupIPsec(ctx context.Context, cfg ike.Config, cr ike.Credentials, prof config.Profile, step func(string)) (*established, error) {
+	sctx, cancel := context.WithTimeout(ctx, e.opt.PushTTL)
+	defer cancel()
+	proved := false
+	link, res, err := e.opt.DialIPsec(sctx, cfg, cr, ike.LinkConfig{DPD: e.opt.Echo, Logf: e.opt.Logf,
+		IKELife: prof.Phase1.Lifetime(), ChildLife: prof.Phase2.Lifetime()}, func(m string) {
+		e.opt.Logf("ike: %s", m)
+		if strings.HasPrefix(m, "EAP-MSCHAPv2") {
+			proved = true
+			step(ipc.MsgApproval)
+		}
+	})
+	if err != nil {
+		e.opt.Logf("IPsec sign-in: %v", err)
+		var refused *ike.NotifyError
+		switch {
+		case errors.As(err, &refused) && refused.IsNoProposal():
+			err = errors.New("The gateway does not accept the encryption settings of this profile. Set them to Automatic or to the values your administrator gave you")
+		case errors.Is(err, ike.ErrSignIn):
+			err = errors.New("Sign-in refused: wrong username or password, or the second factor was not approved")
+		case errors.Is(err, ike.ErrPSK):
+			err = errors.New("The pre-shared key does not match the gateway's")
+		case errors.Is(err, ike.ErrNoAnswer) && proved:
+			err = errors.New("The gateway did not finish the sign-in in time. If a push was sent to your phone, approve it within two minutes")
+		case errors.Is(err, ike.ErrNoAnswer):
+			err = errors.New("The gateway does not answer. Check the server address and the encryption settings; the network may also block UDP ports 500 and 4500")
+		}
+		return nil, err
+	}
+	e.opt.Logf("ike: phase 2 algorithms: %s", res.Algorithms)
+	pol := netcfg.DefaultPolicy
+	pol.Allowed = prof.Allowed()
+	plan, err := netcfg.BuildIPsec(res, link.Peer(), pol)
+	if err != nil {
+		link.Close()
+		return nil, err
+	}
+	return &established{link: link, plan: plan}, nil
+}
+
+func (e *Engine) setupSSL(ctx context.Context, c *forti.Client, prof config.Profile, step func(string)) (*established, error) {
+	sctx, scancel := context.WithTimeout(ctx, 45*time.Second)
+	defer scancel()
+
+	step("Fetching tunnel settings")
+	_, tc, err := c.TunnelConfig(sctx)
+	if err != nil {
+		return nil, fmt.Errorf("Could not fetch tunnel settings: %w", err)
+	}
+	step("Opening tunnel")
+	conn, err := c.DialTunnel(sctx)
+	if err != nil {
+		return nil, fmt.Errorf("Could not open the tunnel: %w", err)
+	}
+	gw := remoteIP(conn)
+	link, err := ppp.Start(sctx, tunnel.New(conn), ppp.Config{Logf: e.opt.Logf, EchoInterval: e.opt.Echo})
+	if err != nil {
+		return nil, fmt.Errorf("PPP negotiation failed: %w", err)
+	}
+	pol := netcfg.DefaultPolicy
+	pol.Allowed = prof.Allowed()
+	plan, err := netcfg.Build(tc, link.Info(), gw, pol)
+	if err != nil {
+		link.Close()
+		return nil, err
+	}
+	up := &established{link: link, plan: plan}
+	if s, err := strconv.Atoi(tc.AuthTimeout.Val); err == nil && s > 0 {
+		up.ttl = time.Duration(s) * time.Second
+	}
+	return up, nil
 }
 
 func (e *Engine) failLocked(msg string) {
@@ -258,10 +421,10 @@ func (e *Engine) failLocked(msg string) {
 }
 
 // run owns one established session until it ends.
-func (e *Engine) run(ctx context.Context, c *forti.Client, prof config.Profile, done chan struct{}) {
+func (e *Engine) run(ctx context.Context, s session, done chan struct{}) {
 	defer close(done)
 	var (
-		link  *ppp.Link
+		link  vpn.Link
 		dev   tun.Device
 		netUp bool
 	)
@@ -274,11 +437,9 @@ func (e *Engine) run(ctx context.Context, c *forti.Client, prof config.Profile, 
 				e.opt.Logf("network teardown: %v", err)
 			}
 		}
-		lctx, lc := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := c.Logout(lctx); err != nil {
-			e.opt.Logf("logout: %v", err)
+		if s.logout != nil {
+			s.logout()
 		}
-		lc()
 	}
 	finish := func(err error) {
 		teardown()
@@ -300,35 +461,13 @@ func (e *Engine) run(ctx context.Context, c *forti.Client, prof config.Profile, 
 		e.mu.Unlock()
 	}
 
-	sctx, scancel := context.WithTimeout(ctx, 45*time.Second)
-	defer scancel()
-
-	step("Fetching tunnel settings")
-	_, tc, err := c.TunnelConfig(sctx)
-	if err != nil {
-		finish(fmt.Errorf("Could not fetch tunnel settings: %w", err))
-		return
-	}
-	step("Opening tunnel")
-	conn, err := c.DialTunnel(sctx)
-	if err != nil {
-		finish(fmt.Errorf("Could not open the tunnel: %w", err))
-		return
-	}
-	gw := remoteIP(conn)
-	link, err = ppp.Start(sctx, tunnel.New(conn), ppp.Config{Logf: e.opt.Logf, EchoInterval: e.opt.Echo})
-	if err != nil {
-		finish(fmt.Errorf("PPP negotiation failed: %w", err))
-		return
-	}
-	info := link.Info()
-	pol := netcfg.DefaultPolicy
-	pol.Allowed = prof.Allowed()
-	plan, err := netcfg.Build(tc, info, gw, pol)
+	up, err := s.setup(ctx, step)
 	if err != nil {
 		finish(err)
 		return
 	}
+	link = up.link
+	plan := up.plan
 	step("Configuring network")
 	dev, warns, err := e.opt.Network.Up(plan)
 	netUp = true // Down is safe even if Up rolled back
@@ -362,16 +501,16 @@ func (e *Engine) run(ctx context.Context, c *forti.Client, prof config.Profile, 
 	e.mu.Lock()
 	e.link = link
 	e.st.State, e.st.Message = ipc.StateConnected, ""
-	e.st.LocalIP = info.LocalIP.String()
+	e.st.LocalIP = plan.LocalIP.String()
 	e.st.Since = now
-	if s, err := strconv.Atoi(tc.AuthTimeout.Val); err == nil && s > 0 {
-		e.st.ExpiresAt = now.Add(time.Duration(s) * time.Second)
+	if up.ttl > 0 {
+		e.st.ExpiresAt = now.Add(up.ttl)
 	}
 	e.st.Routes = len(plan.Routes)
 	e.st.DNSRules = dns
 	e.st.Warnings = warns
 	e.mu.Unlock()
-	e.opt.Logf("connected: IP %s, %d routes, %d DNS rules", info.LocalIP, len(plan.Routes), len(plan.DNSRules))
+	e.opt.Logf("connected: IP %s, %d routes, %d DNS rules", plan.LocalIP, len(plan.Routes), len(plan.DNSRules))
 
 	select {
 	case <-ctx.Done():
@@ -445,6 +584,10 @@ func (e *Engine) SaveProfile(ed ipc.ProfileEdit) (string, error) {
 		Server:      strings.TrimSpace(ed.Server),
 		Realm:       strings.TrimSpace(ed.Realm),
 		TrustedCert: strings.ToLower(strings.ReplaceAll(strings.TrimSpace(ed.TrustedCert), ":", "")),
+		Type:        ed.Type,
+		LocalID:     strings.TrimSpace(ed.LocalID),
+		Phase1:      ed.Phase1,
+		Phase2:      ed.Phase2,
 	}
 	if p.Name == "" {
 		return "", errors.New("Profile name is required")
@@ -465,6 +608,23 @@ func (e *Engine) SaveProfile(ed ipc.ProfileEdit) (string, error) {
 			return "", errors.New("This profile cannot be changed while it is in use")
 		}
 		p.AllowedNetworks = cfg.Profiles[idx].AllowedNetworks // admin-only field
+		if p.Type == config.TypeIPsec {
+			p.PSK = cfg.Profiles[idx].PSK
+		}
+	}
+	if p.Type == config.TypeIPsec && ed.PSK != "" {
+		if len(ed.PSK) > 256 {
+			return "", errors.New("The pre-shared key is too long")
+		}
+		if e.opt.Protect == nil {
+			return "", errors.New("IPsec is not available in this installation")
+		}
+		if p.PSK, err = e.opt.Protect(ed.PSK); err != nil {
+			return "", fmt.Errorf("Could not encrypt the pre-shared key: %w", err)
+		}
+	}
+	if p.Type == config.TypeIPsec && p.PSK == "" {
+		return "", errors.New("Pre-shared key is required")
 	}
 	if err := p.Validate(); err != nil {
 		return "", fmt.Errorf("Invalid profile: %w", err)

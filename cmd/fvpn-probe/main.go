@@ -1,6 +1,6 @@
 // fvpn-probe logs in to a FortiGate SSL-VPN portal (with 2FA), downloads the
 // tunnel configuration, prints a summary and logs out. It opens no tunnel and
-// needs no administrator rights.
+// needs no administrator rights. With -ipsec it tests an IKEv2 gateway instead.
 package main
 
 import (
@@ -34,7 +34,14 @@ func main() {
 		debug   = flag.Bool("debug", false, "show the HTTP exchange (password/cookie hidden)")
 		showXML = flag.Bool("xml", true, "also print the raw XML")
 		outFile = flag.String("out", "", "write the result to this file (only a summary goes to the terminal)")
+
+		ipsec    = flag.Bool("ipsec", false, "test an IPsec (IKEv2, pre-shared key + EAP) gateway instead of SSL-VPN")
+		initOnly = flag.Bool("init-only", false, "with -ipsec: check reachability and the proposal only, send no credentials")
+		localID  = flag.String("local-id", "", "with -ipsec: local ID, if your administrator gave you one")
+		wait     = flag.Duration("wait", 2*time.Minute, "with -ipsec: how long to wait for the sign-in, including a push approval")
 	)
+	phase1 := flag.String("phase1", "", "with -ipsec: ENCRYPTION/HASH/DH[/SECONDS], e.g. aes256/sha256/21 (default: automatic)")
+	phase2 := flag.String("phase2", "", "with -ipsec: same for phase 2; DH \"none\" turns PFS off")
 	flag.Parse()
 	if *server == "" {
 		fmt.Fprintln(os.Stderr, "usage: fvpn-probe -server vpn.example.com[:port] [-realm R] [-user U] [-redact]")
@@ -43,6 +50,15 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
+
+	if *ipsec {
+		o := ipsecOptions{server: *server, user: *user, localID: *localID, phase1: *phase1, phase2: *phase2, outFile: *outFile,
+			initOnly: *initOnly, redact: *redact, wait: *wait}
+		if err := probeIPsec(ctx, o); err != nil {
+			fatal(err)
+		}
+		return
+	}
 
 	cfg := forti.Config{Server: *server, Realm: *realm, UserAgent: *ua, TrustedCert: *pin}
 	if *debug {
@@ -147,7 +163,11 @@ func main() {
 
 	text := out.String()
 	if *redact {
-		text = redactText(text, c.Host(), tc)
+		var domains []string
+		if tc != nil {
+			domains = append(tc.SplitDomains(), tc.SearchDomains()...)
+		}
+		text = redactText(text, c.Host(), domains)
 	}
 	if *outFile == "" {
 		fmt.Println(text)
@@ -227,18 +247,13 @@ var reIPv4 = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 
 // redactText replaces IPv4 addresses (except netmasks) and known domain names
 // with stable placeholders, so network structure stays readable.
-func redactText(s, host string, tc *forti.TunnelConfig) string {
+func redactText(s, host string, domains []string) string {
 	names := map[string]bool{}
 	if h := strings.Split(host, ":")[0]; h != "" {
 		names[h] = true
 	}
-	if tc != nil {
-		for _, d := range tc.SplitDomains() {
-			names[strings.TrimPrefix(d, "*.")] = true
-		}
-		for _, d := range tc.SearchDomains() {
-			names[strings.TrimPrefix(d, "*.")] = true
-		}
+	for _, d := range domains {
+		names[strings.TrimPrefix(d, "*.")] = true
 	}
 	list := make([]string, 0, len(names))
 	for n := range names {

@@ -1,4 +1,4 @@
-// Package vpn glues a PPP link to a packet device (Wintun on Windows, or the
+// Package vpn glues a tunnel link to a packet device (Wintun on Windows, or the
 // in-process gVisor netstack used for testing without privileges).
 package vpn
 
@@ -11,9 +11,20 @@ import (
 	"f-forti/internal/ppp"
 )
 
+// Link is an established tunnel that carries IPv4 packets: ppp.Link for
+// SSL-VPN, ike.Link for IPsec.
+type Link interface {
+	ReadPacket() ([]byte, error)
+	WritePacket([]byte) error
+	Stats() ppp.Stats
+	Done() <-chan struct{}
+	Err() error
+	Close() error
+}
+
 // Bridge copies IPv4 packets between dev and link until ctx is cancelled or
 // either side fails. It does not close dev or link.
-func Bridge(ctx context.Context, dev tun.Device, link *ppp.Link) error {
+func Bridge(ctx context.Context, dev tun.Device, link Link) error {
 	errc := make(chan error, 2)
 
 	go func() { // device -> tunnel

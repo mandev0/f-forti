@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"f-forti/internal/ike"
 )
 
 func TestValidate(t *testing.T) {
@@ -18,6 +20,14 @@ func TestValidate(t *testing.T) {
 		{ID: "x", Server: "user@host:1"},
 		{ID: "x", Server: "h:1", TrustedCert: "abcd"},
 		{ID: "x", Server: "h:1", Realm: "a/b"},
+		{ID: "x", Server: "h:1", Type: "pptp"},
+		{ID: "x", Server: "h:1", PSK: "abc"},
+		{ID: "x", Server: "h:1", Phase1: ike.Phase{DH: "14"}},
+		{ID: "x", Server: "h:500", Type: TypeIPsec, PSK: "abc", Phase1: ike.Phase{Encryption: "des"}},
+		{ID: "x", Server: "h:500", Type: TypeIPsec, PSK: "abc", Phase2: ike.Phase{Life: 5}},
+		{ID: "x", Server: "h:500", Type: TypeIPsec},
+		{ID: "x", Server: "h:500", Type: TypeIPsec, PSK: "abc", Realm: "r"},
+		{ID: "x", Server: "h:500", Type: TypeIPsec, PSK: "abc", LocalID: "a\nb"},
 		{ID: "x", Server: "h:1", AllowedNetworks: []string{"198.18.0.0"}},
 	} {
 		if bad.Validate() == nil {
@@ -52,5 +62,13 @@ func TestLoadSave(t *testing.T) {
 	os.WriteFile(p, []byte(`{"profiles":[],"extra":1}`), 0o600)
 	if _, err := Load(p); err == nil {
 		t.Fatal("bilinmeyen alan kabul edildi")
+	}
+}
+
+func TestIPsecProfile(t *testing.T) {
+	p := Profile{ID: "x", Server: "h:500", Type: TypeIPsec, PSK: "abc", LocalID: "group",
+		Phase1: ike.Phase{Encryption: "aes256", Hash: "sha256", DH: "21", Life: 86400}, Phase2: ike.Phase{DH: "none"}}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }

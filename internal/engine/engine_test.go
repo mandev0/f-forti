@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,8 +21,10 @@ import (
 	"golang.zx2c4.com/wireguard/tun/netstack"
 
 	"f-forti/internal/config"
+	"f-forti/internal/ike"
 	"f-forti/internal/ipc"
 	"f-forti/internal/netcfg"
+	"f-forti/internal/ppp"
 	"f-forti/internal/ppp/ppptest"
 	"f-forti/internal/tunnel"
 )
@@ -335,5 +339,134 @@ func TestProfileEditing(t *testing.T) {
 	}
 	if r := e.Handle(ipc.Request{Op: ipc.OpProfiles}); !r.Locked {
 		t.Fatal("locked bildirilmedi")
+	}
+}
+
+// fakeLink is an IPsec tunnel without a network.
+type fakeLink struct {
+	done   chan struct{}
+	once   sync.Once
+	closed atomic.Bool
+}
+
+func (l *fakeLink) ReadPacket() ([]byte, error) { <-l.done; return nil, l.Err() }
+func (l *fakeLink) WritePacket([]byte) error    { return nil }
+func (l *fakeLink) Stats() ppp.Stats            { return ppp.Stats{RxBytes: 7} }
+func (l *fakeLink) Done() <-chan struct{}       { return l.done }
+func (l *fakeLink) Err() error                  { return errors.New("the gateway ended the session") }
+func (l *fakeLink) Peer() netip.Addr            { return netip.MustParseAddr("203.0.113.1") }
+func (l *fakeLink) drop()                       { l.once.Do(func() { close(l.done) }) }
+func (l *fakeLink) Close() error                { l.closed.Store(true); l.drop(); return nil }
+
+func newIPsecEngine(t *testing.T, fn *fakeNet, link *fakeLink) (e *Engine, id string, cfg *config.Config) {
+	t.Helper()
+	cfg = &config.Config{}
+	e = newEngineCfg(t, cfg, fn)
+	e.opt.Protect = func(s string) (string, error) { return "enc:" + s, nil }
+	e.opt.Unprotect = func(s string) (string, error) { return strings.TrimPrefix(s, "enc:"), nil }
+	e.opt.DialIPsec = func(ctx context.Context, c ike.Config, cr ike.Credentials, lc ike.LinkConfig, ev func(string)) (IPsecLink, *ike.Result, error) {
+		if c.Host != "vpn.example.com" || c.Port != 500 || c.LocalID != "grp" || cr.PSK != "k" || c.Phase1.DH != "14" || lc.ChildLife != time.Hour {
+			return nil, nil, fmt.Errorf("unexpected parameters %+v", c)
+		}
+		if cr.Password == "push" { // waits for an approval that never comes
+			ev("EAP-MSCHAPv2: accepted")
+			<-ctx.Done()
+			return nil, nil, ike.ErrNoAnswer
+		}
+		if cr.Password != "pw" {
+			return nil, nil, ike.ErrSignIn
+		}
+		return link, &ike.Result{Address: netip.MustParseAddr("192.0.2.10"),
+			DNS:     []netip.Addr{netip.MustParseAddr("198.18.0.53")},
+			Subnets: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/15")}}, nil
+	}
+	id, err := e.SaveProfile(ipc.ProfileEdit{Name: "I", Server: "vpn.example.com:500", Type: "ipsec", LocalID: "grp", PSK: "k",
+		Phase1: ike.Phase{DH: "14"}, Phase2: ike.Phase{Life: 3600}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e, id, cfg
+}
+
+func TestIPsecSession(t *testing.T) {
+	fn, link := &fakeNet{}, &fakeLink{done: make(chan struct{})}
+	e, id, _ := newIPsecEngine(t, fn, link)
+	if err := e.Connect(id, "u", "pw"); err != nil {
+		t.Fatal(err)
+	}
+	s := waitState(t, e, ipc.StateConnected)
+	if s.LocalIP != "192.0.2.10" || s.Routes != 1 || s.RxBytes != 7 || !s.ExpiresAt.IsZero() {
+		t.Fatalf("%+v", s)
+	}
+	if fn.up[0].Gateway != link.Peer() {
+		t.Errorf("gateway %v", fn.up[0].Gateway)
+	}
+	e.Disconnect()
+	if e.Status().State != ipc.StateIdle || !link.closed.Load() || fn.downs == 0 {
+		t.Fatal("not cleaned up")
+	}
+}
+
+func TestIPsecFailures(t *testing.T) {
+	link := &fakeLink{done: make(chan struct{})}
+	e, id, _ := newIPsecEngine(t, &fakeNet{}, link)
+	if err := e.Connect(id, "u", "wrong"); err != nil {
+		t.Fatal(err)
+	}
+	if s := waitState(t, e, ipc.StateError); !strings.Contains(s.LastError, "Sign-in refused") {
+		t.Fatalf("%+v", s)
+	}
+
+	// waiting for a push: visible, and can be cancelled
+	e.Connect(id, "u", "push")
+	for end := time.Now().Add(5 * time.Second); e.Status().Message != ipc.MsgApproval; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%+v", e.Status())
+		}
+	}
+	e.Disconnect()
+	if s := e.Status(); s.State != ipc.StateIdle {
+		t.Fatalf("%+v", s)
+	}
+	e.opt.PushTTL = 20 * time.Millisecond
+	e.Connect(id, "u", "push")
+	if s := waitState(t, e, ipc.StateError); !strings.Contains(s.LastError, "push") {
+		t.Fatalf("%+v", s)
+	}
+
+	e.opt.PushTTL = time.Minute
+	e.Connect(id, "u", "pw")
+	waitState(t, e, ipc.StateConnected)
+	link.drop()
+	if s := waitState(t, e, ipc.StateError); !strings.Contains(s.LastError, "ended the session") {
+		t.Fatalf("%+v", s)
+	}
+}
+
+func TestIPsecProfileSecrets(t *testing.T) {
+	e, id, cfg := newIPsecEngine(t, &fakeNet{}, nil)
+	p, _ := cfg.Find(id)
+	if p.PSK != "enc:k" {
+		t.Fatalf("stored key %q", p.PSK)
+	}
+	if r := e.Handle(ipc.Request{Op: ipc.OpProfiles}); !r.Profiles[0].HasPSK || r.Profiles[0].Type != "ipsec" || r.Profiles[0].LocalID != "grp" || r.Profiles[0].Phase1.DH != "14" {
+		t.Fatalf("%+v", r.Profiles[0])
+	}
+	// an empty key keeps the stored one
+	if _, err := e.SaveProfile(ipc.ProfileEdit{ID: id, Name: "J", Server: "vpn.example.com:500", Type: "ipsec"}); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ = cfg.Find(id); p.PSK != "enc:k" || p.Name != "J" {
+		t.Fatalf("%+v", p)
+	}
+	// switching to SSL-VPN forgets it
+	if _, err := e.SaveProfile(ipc.ProfileEdit{ID: id, Name: "J", Server: "vpn.example.com:443"}); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ = cfg.Find(id); p.PSK != "" {
+		t.Fatalf("%+v", p)
+	}
+	if _, err := e.SaveProfile(ipc.ProfileEdit{ID: id, Name: "J", Server: "vpn.example.com:500", Type: "ipsec"}); err == nil {
+		t.Fatal("saved an IPsec profile without a key")
 	}
 }

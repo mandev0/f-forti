@@ -31,12 +31,16 @@ import (
 	"f-forti/internal/engine"
 	"f-forti/internal/ipc"
 	"f-forti/internal/logring"
+	"f-forti/internal/secret"
 	"f-forti/internal/winnet"
 )
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: fvpn-svc <command>
   profile-add -id ID -name NAME -server HOST:PORT [-realm R] [-trusted-cert SHA256] [-allowed-networks CIDR,...]
+  profile-add -type ipsec -id ID -name NAME -server HOST[:PORT] [-local-id ID] [-allowed-networks CIDR,...]
+                 [-phase1 ENC/HASH/DH[/SECONDS]] [-phase2 ...]   (default: automatic)
+                               (asks for the pre-shared key; reads it from stdin if piped)
   profile-remove -id ID
   allow-user USER | deny-user USER
   lock-profiles on|off         disable/enable profile editing in the app
@@ -107,6 +111,9 @@ func serve(ctx context.Context, asService bool, log *logring.Log) error {
 		Save:    func(c *config.Config) error { return config.Save(cfgPath, c) },
 		Logf:    log.Printf,
 		Echo:    30 * time.Second,
+
+		Protect:   secret.Protect,
+		Unprotect: secret.Unprotect,
 	})
 	handler := func(r ipc.Request) ipc.Response {
 		if r.Op == ipc.OpLogs {

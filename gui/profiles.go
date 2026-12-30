@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"f-forti/internal/config"
 	"f-forti/internal/forti"
 	"f-forti/internal/ipc"
 )
@@ -42,7 +43,11 @@ func (a *App) Profiles() (ProfilesInfo, error) {
 
 // SaveProfile creates (empty id) or updates a profile; returns its id.
 func (a *App) SaveProfile(ed ipc.ProfileEdit) (string, error) {
-	srv, err := normalizeServer(ed.Server)
+	port := "443"
+	if ed.Type == config.TypeIPsec {
+		port = "500"
+	}
+	srv, err := normalizeServer(ed.Server, port)
 	if err != nil {
 		return "", err
 	}
@@ -63,7 +68,7 @@ func (a *App) DeleteProfile(id string) error {
 // CheckCert connects to the server (as the current user) and reports its
 // certificate, so the user can decide whether to pin it.
 func (a *App) CheckCert(server string) (CertInfo, error) {
-	srv, err := normalizeServer(server)
+	srv, err := normalizeServer(server, "443")
 	if err != nil {
 		return CertInfo{}, err
 	}
@@ -84,7 +89,7 @@ func (a *App) CheckCert(server string) (CertInfo, error) {
 }
 
 // normalizeServer accepts "host", "host:port" or a pasted URL.
-func normalizeServer(s string) (string, error) {
+func normalizeServer(s, defaultPort string) (string, error) {
 	s = strings.TrimSpace(s)
 	s = strings.TrimPrefix(strings.TrimPrefix(s, "https://"), "http://")
 	if i := strings.IndexAny(s, "/?#"); i >= 0 {
@@ -94,7 +99,7 @@ func normalizeServer(s string) (string, error) {
 		return "", errors.New("Server address is required")
 	}
 	if _, _, err := net.SplitHostPort(s); err != nil {
-		s = net.JoinHostPort(strings.Trim(s, "[]"), "443")
+		s = net.JoinHostPort(strings.Trim(s, "[]"), defaultPort)
 	}
 	host, port, err := net.SplitHostPort(s)
 	if err != nil || host == "" || port == "" || strings.ContainsAny(host, " @\\") {

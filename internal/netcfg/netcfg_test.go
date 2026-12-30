@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"f-forti/internal/forti"
+	"f-forti/internal/ike"
 	"f-forti/internal/ppp"
 )
 
@@ -87,5 +88,30 @@ func TestNegateRefused(t *testing.T) {
 	_, err := Build(parse(t, x), ppp.Info{LocalIP: netip.MustParseAddr("198.18.1.1")}, netip.Addr{}, DefaultPolicy)
 	if err == nil {
 		t.Fatal("negate reddedilmeliydi")
+	}
+}
+
+func TestBuildIPsec(t *testing.T) {
+	res := &ike.Result{
+		Address: netip.MustParseAddr("192.0.2.10"),
+		DNS:     []netip.Addr{netip.MustParseAddr("198.18.0.53")},
+		Subnets: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.18.1.1/32"), netip.MustParsePrefix("0.0.0.0/0")},
+	}
+	c, err := BuildIPsec(res, netip.MustParseAddr("203.0.113.1"), DefaultPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Routes) != 1 || c.Routes[0].String() != "198.18.0.0/15" || len(c.DNSServers) != 1 ||
+		len(c.DNSRules) != 0 || c.MTU != ike.MTU || len(c.Warnings) != 1 {
+		t.Fatalf("%+v", c)
+	}
+	res.Domains = []string{"Example.COM"}
+	if c, err = BuildIPsec(res, netip.Addr{}, DefaultPolicy); err != nil || len(c.DNSRules) != 1 ||
+		c.DNSRules[0].Domains[0] != "example.com" || c.DNSRules[0].Servers[0] != res.DNS[0] {
+		t.Fatalf("%+v %v", c, err)
+	}
+	res.Subnets = nil
+	if _, err = BuildIPsec(res, netip.Addr{}, DefaultPolicy); err == nil {
+		t.Fatal("accepted a full tunnel")
 	}
 }

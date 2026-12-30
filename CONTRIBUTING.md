@@ -49,8 +49,11 @@ bin/fvpn-cli -server vpn.example.com:10443 -socks 127.0.0.1:1080
 
 `fvpn-probe` signs in, prints the tunnel configuration and hints (SAML,
 host check, full tunnel) and signs out; `-redact` masks addresses for
-sharing. `fvpn-cli` brings the tunnel up inside a userspace TCP/IP stack (gVisor), runs
-DNS/TCP/ping checks and can serve a loopback SOCKS5 proxy.
+sharing. With `-ipsec` it tests an IKEv2 gateway (pre-shared key + EAP-MSCHAPv2)
+instead; add `-init-only` to check reachability and the proposal without
+sending credentials. `fvpn-cli` brings the tunnel up inside a userspace TCP/IP stack (gVisor), runs
+DNS/TCP/ping checks and can serve a loopback SOCKS5 proxy; `-ipsec` works
+here too.
 
 ## Pull requests
 

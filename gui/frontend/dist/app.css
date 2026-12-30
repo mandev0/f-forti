@@ -302,6 +302,14 @@ svg[class^="ic"], svg[class*=" ic"] {
 .op-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .op-sub { margin-top: 0; }
 .op-radios { display: flex; flex-direction: column; gap: 10px; }
+.type-radios { display: flex; gap: 24px; }
+.adv-btn { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; padding: 0; border: 0; background: none; font: inherit; font-size: 14px; color: rgb(var(--g300, var(--g200))); cursor: pointer; }
+.adv-btn:hover { color: rgb(var(--g200)); }
+.adv-btn[aria-expanded="true"] svg { transform: rotate(180deg); }
+.adv-title { font-size: 13px; font-weight: 600; color: rgb(var(--g200)); }
+select.input { appearance: none; -webkit-appearance: none; padding-right: 30px; background-repeat: no-repeat; background-position: right 10px center; background-size: 14px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); }
+select.input option { background: rgb(var(--g930)); color: rgb(var(--g200)); }
 .check input[type="radio"] { border-radius: 50%; }
 .check input[type="radio"]:checked { background: radial-gradient(circle, white 0 3px, var(--accent) 3.5px); }
 .check input:focus-visible { box-shadow: 0 0 0 2px rgb(var(--g940)), 0 0 0 4px rgb(var(--g500) / .25); }
