@@ -133,7 +133,8 @@ fvpn-svc lock-profiles on
 fvpn-svc show
 ```
 
-For IPsec, add `-type ipsec`; the command asks for the pre-shared key:
+For IPsec, add `-type ipsec`; the command asks for the pre-shared key
+(the service must be running, because it encrypts the key):
 
 ```bat
 fvpn-svc profile-add -type ipsec -id office -name "Office" -server vpn.example.com
@@ -163,8 +164,10 @@ described in [CONTRIBUTING.md](CONTRIBUTING.md).
 ## Security
 
 - Passwords are never stored. Every connection signs in again from scratch.
-- IPsec pre-shared keys are stored encrypted (Windows DPAPI) in a folder that
-  only administrators can read. The app can replace a key but never read it.
+- IPsec pre-shared keys are stored encrypted (Windows DPAPI, bound to the
+  service's LocalSystem account) in a folder that only administrators can
+  read. The app can replace a key but never read it. An administrator of the
+  PC can still get at it, so use a long random key.
 - The service only accepts pipe clients listed in its configuration.
 - Binaries are built in GitHub Actions from this repository. They are not
   packed (no UPX), and symbols are kept, which helps antivirus heuristics.

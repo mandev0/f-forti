@@ -19,6 +19,9 @@ import (
 // MaxMessage bounds one request/response line.
 const MaxMessage = 64 << 10
 
+// MaxPSK bounds a pre-shared key in bytes.
+const MaxPSK = 256
+
 // Ops accepted by the service. Nothing else is.
 const (
 	OpStatus     = "status"
@@ -29,6 +32,9 @@ const (
 	OpLogs       = "logs"
 	OpProfileSet = "profile_save"
 	OpProfileDel = "profile_delete"
+	// OpProtect encrypts a pre-shared key for the profile file, so that only
+	// the service can read it. For administrators (fvpn-svc profile-add).
+	OpProtect = "protect"
 )
 
 // ProfileEdit creates (empty ID) or updates a profile. An empty PSK keeps the
@@ -54,6 +60,7 @@ type Request struct {
 	Password string       `json:"password,omitempty"`
 	Code     string       `json:"code,omitempty"`
 	Edit     *ProfileEdit `json:"edit,omitempty"`
+	Secret   string       `json:"secret,omitempty"`
 }
 
 // Validate rejects malformed requests before they reach the engine.
@@ -61,7 +68,14 @@ func (r *Request) Validate() error {
 	if r.Edit != nil && r.Op != OpProfileSet {
 		return errors.New("edit is only valid with profile_save")
 	}
+	if r.Secret != "" && r.Op != OpProtect {
+		return errors.New("secret is only valid with protect")
+	}
 	switch r.Op {
+	case OpProtect:
+		if r.Secret == "" || len(r.Secret) > MaxPSK || r.Profile != "" || r.Username != "" || r.Password != "" || r.Code != "" {
+			return errors.New("protect: only a secret of limited length is allowed")
+		}
 	case OpStatus, OpProfiles, OpDisconnect, OpLogs:
 		if r.Profile != "" || r.Username != "" || r.Password != "" || r.Code != "" {
 			return errors.New("this operation takes no parameters")
@@ -147,6 +161,7 @@ type Response struct {
 	Locked   bool          `json:"locked,omitempty"` // profiles are admin-managed
 	ID       string        `json:"id,omitempty"`     // profile_save result
 	Logs     []string      `json:"logs,omitempty"`
+	Blob     string        `json:"blob,omitempty"` // protect result
 }
 
 // Handler serves one request.
@@ -176,7 +191,7 @@ func ServeConn(c net.Conn, h Handler) error {
 		} else {
 			resp = h(req)
 		}
-		req.Password, req.Code, req.Edit = "", "", nil
+		req.Password, req.Code, req.Secret, req.Edit = "", "", "", nil
 		if err := writeMsg(c, resp); err != nil {
 			return err
 		}

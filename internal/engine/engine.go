@@ -613,7 +613,7 @@ func (e *Engine) SaveProfile(ed ipc.ProfileEdit) (string, error) {
 		}
 	}
 	if p.Type == config.TypeIPsec && ed.PSK != "" {
-		if len(ed.PSK) > 256 {
+		if len(ed.PSK) > ipc.MaxPSK {
 			return "", errors.New("The pre-shared key is too long")
 		}
 		if e.opt.Protect == nil {

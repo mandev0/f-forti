@@ -57,3 +57,20 @@ func TestOversizeRejected(t *testing.T) {
 	}
 	a.Close()
 }
+
+func TestProtectRequest(t *testing.T) {
+	for _, c := range []struct {
+		r  Request
+		ok bool
+	}{
+		{Request{Op: OpProtect, Secret: "k"}, true},
+		{Request{Op: OpProtect}, false},
+		{Request{Op: OpProtect, Secret: strings.Repeat("k", MaxPSK+1)}, false},
+		{Request{Op: OpProtect, Secret: "k", Profile: "x"}, false},
+		{Request{Op: OpStatus, Secret: "k"}, false},
+	} {
+		if err := c.r.Validate(); (err == nil) != c.ok {
+			t.Errorf("%s with %d bytes: %v", c.r.Op, len(c.r.Secret), err)
+		}
+	}
+}

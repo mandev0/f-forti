@@ -9,11 +9,11 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// The machine scope lets both the service (LocalSystem) and an administrator
-// running fvpn-svc use the value. Any process on this PC could decrypt it, so
-// the admin-only ACL of the configuration directory protects it from other
-// users; DPAPI protects copies of the file that leave the PC.
-const flags = windows.CRYPTPROTECT_UI_FORBIDDEN | windows.CRYPTPROTECT_LOCAL_MACHINE
+// No CRYPTPROTECT_LOCAL_MACHINE: the value is bound to the account that calls
+// Protect, which is LocalSystem in the service. A copy of the configuration
+// file is then useless to other accounts, on this PC too. Tools that run as an
+// administrator must ask the service to encrypt (ipc.OpProtect).
+const flags = windows.CRYPTPROTECT_UI_FORBIDDEN
 
 func blob(b []byte) *windows.DataBlob {
 	return &windows.DataBlob{Size: uint32(len(b)), Data: unsafe.SliceData(b)}
@@ -26,7 +26,7 @@ func take(out *windows.DataBlob) []byte {
 	return b
 }
 
-// Protect encrypts s with DPAPI and returns base64.
+// Protect encrypts s with DPAPI for the current account and returns base64.
 func Protect(s string) (string, error) {
 	if s == "" {
 		return "", errors.New("empty secret")
@@ -38,7 +38,7 @@ func Protect(s string) (string, error) {
 	return base64.StdEncoding.EncodeToString(take(&out)), nil
 }
 
-// Unprotect reverses Protect.
+// Unprotect reverses Protect; it must run under the same account.
 func Unprotect(s string) (string, error) {
 	b, err := base64.StdEncoding.DecodeString(s)
 	if err != nil || len(b) == 0 {

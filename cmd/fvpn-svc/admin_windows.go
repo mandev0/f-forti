@@ -26,7 +26,6 @@ import (
 	"f-forti/internal/config"
 	"f-forti/internal/ike"
 	"f-forti/internal/ipc"
-	"f-forti/internal/secret"
 )
 
 const (
@@ -311,7 +310,7 @@ func cmdProfileAdd(args []string) error {
 		if psk == "" {
 			return errors.New("the pre-shared key is empty")
 		}
-		if p.PSK, err = secret.Protect(psk); err != nil {
+		if p.PSK, err = protectInService(psk); err != nil {
 			return err
 		}
 	}
@@ -325,6 +324,24 @@ func cmdProfileAdd(args []string) error {
 	}
 	fmt.Println("profile saved:", p.ID)
 	return nil
+}
+
+// protectInService lets the running service encrypt the key: only the account
+// that encrypts can decrypt.
+func protectInService(psk string) (string, error) {
+	cl, err := ipc.Dial(5*time.Second, ipc.DialOptions{})
+	if err != nil {
+		return "", err
+	}
+	defer cl.Close()
+	resp, err := cl.Do(ipc.Request{Op: ipc.OpProtect, Secret: psk}, 10*time.Second)
+	if err != nil {
+		return "", err
+	}
+	if !resp.OK || resp.Blob == "" {
+		return "", fmt.Errorf("the service refused: %s", resp.Error)
+	}
+	return resp.Blob, nil
 }
 
 func cmdProfileRemove(args []string) error {
