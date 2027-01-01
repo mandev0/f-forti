@@ -14,7 +14,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 )
 
-const version = "0.9.5"
+const version = "0.10.0"
 
 //go:embed all:frontend/dist
 var assets embed.FS

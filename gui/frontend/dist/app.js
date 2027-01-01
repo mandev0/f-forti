@@ -29,6 +29,7 @@ const OP_LABEL = {
   "next-code": "Waiting for the next 1Password code...",
   verify: "Verifying code...",
 };
+const MSG_APPROVAL = "Waiting for approval";   // ipc.MsgApproval: a push may be on its way
 const CHAL_TTL = 180;
 const SESSION = ["need_2fa", "connecting", "connected", "disconnecting"];
 
@@ -164,7 +165,7 @@ function renderMain() {
   if (serviceError) label = "Service unavailable";
   else if (opBusy && s !== "connected") label = OP_LABEL[opPhase] || OP_LABEL.credentials;
   else if (s === "need_2fa") label = "Waiting for verification code";
-  else if (s === "connecting") label = "Connecting...";
+  else if (s === "connecting") label = status.message === MSG_APPROVAL ? MSG_APPROVAL + "..." : "Connecting...";
   else if (s === "connected") label = "Connected";
   else if (s === "disconnecting") label = "Disconnecting...";
   text("statusText", label);
@@ -264,7 +265,7 @@ function renderSettings() {
     const nm = document.createElement("span"); nm.textContent = p.name; n.appendChild(nm);
     if (p.id === act) { const tag = document.createElement("span"); tag.className = "p-tag"; tag.textContent = "In use"; n.appendChild(tag); }
     const sub = document.createElement("div"); sub.className = "p-sub selectable";
-    sub.textContent = p.server + (p.realm ? ` · realm ${p.realm}` : "") + (p.trustedCert ? " · pinned certificate" : "") + (opActive(p.id) ? " · 1Password" : "");
+    sub.textContent = p.server + (p.type === "ipsec" ? " · IPsec" : "") + (p.realm ? ` · realm ${p.realm}` : "") + (p.trustedCert ? " · pinned certificate" : "") + (opActive(p.id) ? " · 1Password" : "");
     t.append(n, sub);
     r.appendChild(t);
     if (!init.locked) {
@@ -457,6 +458,11 @@ function openProfileDialog(p) {
   $("pName").value = p ? p.name : "";
   $("pServer").value = p ? p.server : "";
   $("pRealm").value = p ? (p.realm || "") : "";
+  $("pPSK").value = "";
+  $("pLocalId").value = p ? (p.localId || "") : "";
+  setPhase(1, p && p.phase1);
+  setPhase(2, p && p.phase2);
+  setAdvUI(!!p && !!(p.phase1 || p.phase2));
   $("pPin").checked = false;
   certView("none");
   fieldErr("pErr", "");
@@ -469,14 +475,74 @@ function openProfileDialog(p) {
   $("opOtpVault").value = op.otpVault || "";
   $("opOtpAccount").value = op.otpAccount || "";
   setOtpUI(op.manualOtp ? "manual" : (op.otpItem || op.otpVault || op.otpAccount) ? "separate" : "item");
+  setTypeUI(p ? (p.type || "") : "");
   show("opSection", !!init.onePasswordOn);
   text("opState", "");
   openDialog("dlgProfile");
   $("pName").focus();
 }
 
+function profType() {
+  const r = document.querySelector('input[name="pType"]:checked');
+  return r ? r.value : "";
+}
+
+// Algorithms: an empty value means automatic. A value the list does not have
+// (an administrator can store several, "aes256,aes128") is added to it.
+function setPhase(n, ph) {
+  ph = ph || {};
+  for (const [id, v] of [["Enc", ph.encryption], ["Hash", ph.hash], ["DH", ph.dh]]) {
+    const s = $(`p${n}${id}`);
+    for (const o of [...s.options]) if (o.dataset.extra) o.remove();
+    if (v && ![...s.options].some((o) => o.value === v)) {
+      const o = new Option(v, v);
+      o.dataset.extra = "1";
+      s.add(o);
+    }
+    s.value = v || "";
+  }
+  $(`p${n}Life`).value = ph.life || "";
+}
+
+function getPhase(n) {
+  const ph = {}, v = (id) => $(`p${n}${id}`).value.trim();
+  if (v("Enc")) ph.encryption = v("Enc");
+  if (v("Hash")) ph.hash = v("Hash");
+  if (v("DH")) ph.dh = v("DH");
+  if (v("Life")) ph.life = Number(v("Life"));
+  return ph;
+}
+
+function lifeOK(n) {
+  const v = $(`p${n}Life`).value.trim();
+  return !v || (/^\d+$/.test(v) && +v >= 300 && +v <= 604800);
+}
+
+function setAdvUI(on) {
+  $("advBtn").setAttribute("aria-expanded", String(on));
+  show("advBox", on);
+}
+
+function setTypeUI(type) {
+  const ipsec = type === "ipsec";
+  for (const r of document.querySelectorAll('input[name="pType"]')) r.checked = r.value === type;
+  show("pskField", ipsec);
+  show("localIdField", ipsec);
+  show("advField", ipsec);
+  show("realmField", !ipsec);
+  show("certField", !ipsec);
+  $("pServer").placeholder = ipsec ? "vpn.example.com" : "vpn.example.com:10443";
+  $("pPSK").placeholder = keepsPSK() ? "Unchanged" : "";
+  // IPsec confirms the second factor with a push, never with a code.
+  show("opOtpGroup", !ipsec);
+  show("opOtpFields", !ipsec && otpMode() === "separate");
+}
+
+// The stored key is never shown; leaving the field empty keeps it.
+function keepsPSK() { return !!editing && editing.type === "ipsec" && !!editing.hasPsk; }
+
 function certView(mode) {
-  const same = editing && $("pServer").value.trim() === editing.server;
+  const same = editing && !editing.type && $("pServer").value.trim() === editing.server;
   show("certBox", mode === "checked");
   show("pinRow", mode === "checked" && !cert.verified);
   $("certCheck").disabled = mode === "checking";
@@ -519,10 +585,15 @@ async function saveProfile() {
   if (!server) { fieldErr("pErr", "Enter the server address"); return; }
   const op = opForm();
   if (init.onePasswordOn && op.enabled && !op.item) { fieldErr("pErr", "Enter the 1Password item"); $("opItem").focus(); return; }
-  if (init.onePasswordOn && op.enabled && otpMode() === "separate" && !op.otpItem) { fieldErr("pErr", "Enter the 1Password item for the one-time password"); $("opOtpItem").focus(); return; }
+  if (init.onePasswordOn && op.enabled && profType() !== "ipsec" && otpMode() === "separate" && !op.otpItem) { fieldErr("pErr", "Enter the 1Password item for the one-time password"); $("opOtpItem").focus(); return; }
+  const type = profType();
+  const psk = $("pPSK").value;
   let pin = "";
-  const same = editing && server === editing.server;
-  if (cert) {
+  const same = editing && !editing.type && server === editing.server;
+  if (type === "ipsec") {
+    if (!psk && !keepsPSK()) { fieldErr("pErr", "Enter the pre-shared key"); $("pPSK").focus(); return; }
+    for (const n of [1, 2]) if (!lifeOK(n)) { setAdvUI(true); fieldErr("pErr", "Key life must be between 300 and 604800 seconds"); $(`p${n}Life`).focus(); return; }
+  } else if (cert) {
     if (!cert.verified) {
       if (!$("pPin").checked) { fieldErr("pErr", "The certificate is not trusted. Tick \"Trust this certificate\" to save."); return; }
       pin = cert.fingerprint;
@@ -539,10 +610,16 @@ async function saveProfile() {
     const id = await api().SaveProfile({
       id: editing ? editing.id : "",
       name,
-      server: cert ? cert.server : server,
-      realm: $("pRealm").value.trim(),
+      server: cert && type !== "ipsec" ? cert.server : server,
+      realm: type === "ipsec" ? "" : $("pRealm").value.trim(),
       trustedCert: pin,
+      type,
+      localId: type === "ipsec" ? $("pLocalId").value.trim() : "",
+      psk: type === "ipsec" ? psk : "",
+      phase1: type === "ipsec" ? getPhase(1) : {},
+      phase2: type === "ipsec" ? getPhase(2) : {},
     });
+    $("pPSK").value = "";
     if (init.onePasswordOn) {
       await api().Set1Password(id, op);
       init.onePassword = init.onePassword || {};
@@ -575,7 +652,7 @@ function setOtpUI(mode) {
 }
 
 function opForm() {
-  const mode = otpMode(), sep = mode === "separate";
+  const mode = profType() === "ipsec" ? "manual" : otpMode(), sep = mode === "separate";
   return {
     enabled: $("opEnabled").getAttribute("aria-checked") === "true",
     item: $("opItem").value.trim(),
@@ -591,7 +668,7 @@ function opForm() {
 async function testOP() {
   const op = opForm();
   if (!op.item) { $("opItem").focus(); return; }
-  if (otpMode() === "separate" && !op.otpItem) { $("opOtpItem").focus(); return; }
+  if (profType() !== "ipsec" && otpMode() === "separate" && !op.otpItem) { $("opOtpItem").focus(); return; }
   const s = $("opState");
   s.classList.remove("op-ok");
   s.textContent = "Waiting for 1Password...";
@@ -601,7 +678,8 @@ async function testOP() {
     const otp = r.manualOtp ? "code entered manually"
       : r.hasOtp ? (r.separateOtp ? "one-time password found in the other item" : "one-time password found")
       : (r.separateOtp ? "no one-time password in the other item" : "no one-time password");
-    const parts = [r.username || "no username", r.hasPassword ? "password found" : "no password", otp];
+    const parts = [r.username || "no username", r.hasPassword ? "password found" : "no password"];
+    if (profType() !== "ipsec") parts.push(otp);
     s.textContent = parts.join(" · ");
     s.classList.add("op-ok");
   } catch (e) {
@@ -722,6 +800,8 @@ function wire() {
   $("codeX").addEventListener("click", () => { closeDialog(); disconnect(); });
   $("pServer").addEventListener("input", () => { cert = null; certView("none"); });
   $("certCheck").addEventListener("click", checkCert);
+  $("advBtn").addEventListener("click", () => setAdvUI($("advBtn").getAttribute("aria-expanded") !== "true"));
+  for (const r of document.querySelectorAll('input[name="pType"]')) r.addEventListener("change", () => setTypeUI(profType()));
   $("opEnabled").addEventListener("click", () => setOpUI($("opEnabled").getAttribute("aria-checked") !== "true"));
   for (const r of document.querySelectorAll('input[name="opOtpMode"]')) r.addEventListener("change", () => setOtpUI(otpMode()));
   $("opTest").addEventListener("click", testOP);

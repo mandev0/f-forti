@@ -1,4 +1,4 @@
-// Package netcfg turns what the gateway sent (XML + IPCP) into a validated,
+// Package netcfg turns what the gateway sent (XML + IPCP, or IKE mode config) into a validated,
 // platform-independent network plan that an OS backend can apply.
 package netcfg
 
@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"f-forti/internal/forti"
+	"f-forti/internal/ike"
 	"f-forti/internal/ppp"
 )
 
@@ -46,31 +47,70 @@ type Policy struct {
 // DefaultPolicy refuses default/huge routes; anything /8 or narrower is OK.
 var DefaultPolicy = Policy{MinPrefixBits: 8}
 
-// Build creates the plan. It fails only when the session is unusable.
-func Build(tc *forti.TunnelConfig, info ppp.Info, gateway netip.Addr, pol Policy) (*Config, error) {
-	if !info.LocalIP.Is4() || info.LocalIP.IsUnspecified() {
-		return nil, errors.New("no valid tunnel IP")
-	}
-	c := &Config{LocalIP: info.LocalIP, Gateway: gateway, MTU: info.PeerMRU}
-	if c.MTU < 576 || c.MTU > 1500 {
-		c.MTU = 1400
-	}
+// input is what a gateway sent, independent of the protocol.
+type input struct {
+	localIP   netip.Addr
+	mtu       int
+	routes    []netip.Prefix
+	badRoutes []string
+	dns       []netip.Addr
+	dnsRules  []DNSRule // Servers may be empty: dns applies
+	search    []string
+}
 
+// Build creates the plan for SSL-VPN. It fails only when the session is
+// unusable.
+func Build(tc *forti.TunnelConfig, info ppp.Info, gateway netip.Addr, pol Policy) (*Config, error) {
 	if tc.IPv4.Split.Negate != "" && tc.IPv4.Split.Negate != "0" && tc.IPv4.Split.Negate != "false" {
 		return nil, errors.New("negated split tunnel is not supported yet")
 	}
+	in := input{localIP: info.LocalIP, mtu: info.PeerMRU, dns: slices.Clone(info.DNS), search: tc.SearchDomains()}
+	in.routes, in.badRoutes = tc.Routes()
+	for _, s := range tc.DNSServers() {
+		if a, err := netip.ParseAddr(s); err == nil {
+			in.dns = append(in.dns, a)
+		}
+	}
+	for _, g := range tc.IPv4.SplitDNS {
+		rule := DNSRule{Domains: splitList(g.Domains)}
+		for _, s := range []string{g.DNS1, g.DNS2} {
+			if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
+				rule.Servers = append(rule.Servers, a)
+			}
+		}
+		in.dnsRules = append(in.dnsRules, rule)
+	}
+	return build(in, gateway, pol)
+}
+
+// BuildIPsec creates the plan from the mode-config answer of an IPsec gateway.
+func BuildIPsec(r *ike.Result, gateway netip.Addr, pol Policy) (*Config, error) {
+	in := input{localIP: r.Address, mtu: ike.MTU, routes: r.Subnets, dns: r.DNS}
+	if len(r.Domains) > 0 {
+		in.dnsRules = []DNSRule{{Domains: r.Domains}}
+	}
+	return build(in, gateway, pol)
+}
+
+func build(in input, gateway netip.Addr, pol Policy) (*Config, error) {
+	if !in.localIP.Is4() || in.localIP.IsUnspecified() {
+		return nil, errors.New("no valid tunnel IP")
+	}
+	c := &Config{LocalIP: in.localIP, Gateway: gateway, MTU: in.mtu}
+	if c.MTU < 576 || c.MTU > 1500 {
+		c.MTU = 1400
+	}
 	// Filter first, then compact: a rejected broad route must not swallow
 	// the narrower ones during compaction.
-	routes, bad := tc.Routes()
-	for _, b := range bad {
+	for _, b := range in.badRoutes {
 		c.Warnings = append(c.Warnings, "skipped unparsable route: "+b)
 	}
-	if len(routes) == 0 {
+	if len(in.routes) == 0 {
 		return nil, errors.New("the gateway sent no split-tunnel routes (full tunnel is not supported in this version)")
 	}
 	var accepted []netip.Prefix
 	rejected := map[netip.Prefix]bool{}
-	for _, r := range routes {
+	for _, r := range in.routes {
 		if !r.Addr().Is4() || rejected[r] {
 			continue
 		}
@@ -91,23 +131,23 @@ func Build(tc *forti.TunnelConfig, info ppp.Info, gateway netip.Addr, pol Policy
 		return nil, errors.New("no routes left after applying the policy")
 	}
 
-	// DNS: split-DNS groups become rules. Servers from IPCP/XML are only
-	// used as fallback servers for groups that name none.
-	fallback := slices.Clone(info.DNS)
-	for _, s := range tc.DNSServers() {
-		if a, err := netip.ParseAddr(s); err == nil && a.Is4() && !slices.Contains(fallback, a) {
+	// DNS: split-DNS groups become rules. The general servers are only used
+	// as fallback for groups that name none.
+	var fallback []netip.Addr
+	for _, a := range in.dns {
+		if a.Is4() && !a.IsUnspecified() && !slices.Contains(fallback, a) {
 			fallback = append(fallback, a)
 		}
 	}
-	for _, g := range tc.IPv4.SplitDNS {
+	for _, g := range in.dnsRules {
 		var rule DNSRule
-		for _, d := range splitList(g.Domains) {
+		for _, d := range g.Domains {
 			if d = normDomain(d); d != "" && !slices.Contains(rule.Domains, d) {
 				rule.Domains = append(rule.Domains, d)
 			}
 		}
-		for _, s := range []string{g.DNS1, g.DNS2} {
-			if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && a.Is4() && !a.IsUnspecified() {
+		for _, a := range g.Servers {
+			if a.Is4() && !a.IsUnspecified() {
 				rule.Servers = append(rule.Servers, a)
 			}
 		}
@@ -119,7 +159,7 @@ func Build(tc *forti.TunnelConfig, info ppp.Info, gateway netip.Addr, pol Policy
 		}
 		c.DNSRules = append(c.DNSRules, rule)
 	}
-	for _, d := range tc.SearchDomains() {
+	for _, d := range in.search {
 		if d = normDomain(d); d != "" && !slices.Contains(c.SearchDomains, d) {
 			c.SearchDomains = append(c.SearchDomains, d)
 		}

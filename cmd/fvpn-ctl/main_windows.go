@@ -115,7 +115,11 @@ func printStatus(s *ipc.Status) {
 	}
 	if s.LocalIP != "" {
 		fmt.Printf("IP      : %s\n", s.LocalIP)
-		fmt.Printf("uptime  : %s (session ends %s)\n", time.Since(s.Since).Round(time.Second), s.ExpiresAt.Local().Format("15:04"))
+		ends := ""
+		if !s.ExpiresAt.IsZero() {
+			ends = " (session ends " + s.ExpiresAt.Local().Format("15:04") + ")"
+		}
+		fmt.Printf("uptime  : %s%s\n", time.Since(s.Since).Round(time.Second), ends)
 		fmt.Printf("routes  : %d\n", s.Routes)
 		for _, d := range s.DNSRules {
 			fmt.Printf("DNS     : %s\n", d)

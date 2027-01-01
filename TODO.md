@@ -26,8 +26,8 @@ before implementation.
       generic login failure.
 - [ ] **Host check.** Not planned to be implemented; document it as
       unsupported (done in the README) and give a clear error (see above).
-- [ ] (Later) FortiOS 7.6.3+ removes SSL-VPN tunnel mode, so IPsec/IKEv2
-      would be needed.
+- [ ] **More IPsec variants.** IKEv2 with PSK + EAP-MSCHAPv2
+      works. Missing: typed FortiToken codes, SAML, `network-id`, IPsec over TCP.
 
 ## Code signing / EDR allow-listing
 

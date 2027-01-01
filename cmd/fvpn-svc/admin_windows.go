@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,7 +22,9 @@ import (
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
+	"f-forti/internal/cliauth"
 	"f-forti/internal/config"
+	"f-forti/internal/ike"
 	"f-forti/internal/ipc"
 )
 
@@ -271,14 +275,44 @@ func cmdProfileAdd(args []string) error {
 	fs.StringVar(&p.Realm, "realm", "", "realm (if any)")
 	fs.StringVar(&p.TrustedCert, "trusted-cert", "", "server certificate SHA-256")
 	fs.StringVar(&nets, "allowed-networks", "", "optional: networks the gateway may push (CIDR,CIDR)")
+	fs.StringVar(&p.Type, "type", "", "ssl (default) or ipsec")
+	fs.StringVar(&p.LocalID, "local-id", "", "IPsec local ID (if any)")
+	phase1 := fs.String("phase1", "", "IPsec phase 1 as ENCRYPTION/HASH/DH[/SECONDS], e.g. aes256/sha256/21 (default: automatic)")
+	phase2 := fs.String("phase2", "", "IPsec phase 2, same format; DH \"none\" turns PFS off")
 	fs.Parse(args)
 	p.AllowedNetworks = splitCSV(nets)
+	var err1, err2 error
+	p.Phase1, err1 = ike.ParsePhase(*phase1)
+	p.Phase2, err2 = ike.ParsePhase(*phase2)
+	if err := errors.Join(err1, err2); err != nil {
+		return err
+	}
+	switch p.Type {
+	case "ssl":
+		p.Type = config.TypeSSL
+	case config.TypeIPsec:
+		if _, _, err := net.SplitHostPort(p.Server); err != nil && p.Server != "" {
+			p.Server = net.JoinHostPort(p.Server, "500")
+		}
+	}
 	if p.Name == "" {
 		p.Name = p.ID
 	}
 	path, c, err := loadForEdit()
 	if err != nil {
 		return err
+	}
+	if p.Type == config.TypeIPsec {
+		psk, err := cliauth.ReadSecret(bufio.NewReader(os.Stdin), "Pre-shared key: ")
+		if err != nil {
+			return err
+		}
+		if psk == "" {
+			return errors.New("the pre-shared key is empty")
+		}
+		if p.PSK, err = protectInService(psk); err != nil {
+			return err
+		}
 	}
 	if err := p.Validate(); err != nil {
 		return err
@@ -290,6 +324,24 @@ func cmdProfileAdd(args []string) error {
 	}
 	fmt.Println("profile saved:", p.ID)
 	return nil
+}
+
+// protectInService lets the running service encrypt the key: only the account
+// that encrypts can decrypt.
+func protectInService(psk string) (string, error) {
+	cl, err := ipc.Dial(5*time.Second, ipc.DialOptions{})
+	if err != nil {
+		return "", err
+	}
+	defer cl.Close()
+	resp, err := cl.Do(ipc.Request{Op: ipc.OpProtect, Secret: psk}, 10*time.Second)
+	if err != nil {
+		return "", err
+	}
+	if !resp.OK || resp.Blob == "" {
+		return "", fmt.Errorf("the service refused: %s", resp.Error)
+	}
+	return resp.Blob, nil
 }
 
 func cmdProfileRemove(args []string) error {
@@ -352,6 +404,11 @@ func cmdShow() error {
 	var users []user
 	for _, s := range c.AllowedUsers {
 		users = append(users, user{s, sidName(s)})
+	}
+	for i := range c.Profiles {
+		if c.Profiles[i].PSK != "" {
+			c.Profiles[i].PSK = "(stored)"
+		}
 	}
 	out := map[string]any{"allowedUsers": users, "profiles": c.Profiles}
 	b, _ := json.MarshalIndent(out, "", "  ")

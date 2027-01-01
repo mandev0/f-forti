@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"f-forti/internal/ike"
 )
 
 // Profile is one VPN gateway.
@@ -26,7 +28,20 @@ type Profile struct {
 	TrustedCert string `json:"trustedCert,omitempty"` // SHA-256 hex pin
 	// AllowedNetworks optionally restricts which routes the gateway may push.
 	AllowedNetworks []string `json:"allowedNetworks,omitempty"`
+
+	Type    string `json:"type,omitempty"` // TypeSSL or TypeIPsec
+	PSK     string `json:"psk,omitempty"`  // IPsec pre-shared key, encrypted (package secret)
+	LocalID string `json:"localId,omitempty"`
+	// IPsec algorithms; empty = negotiate automatically.
+	Phase1 ike.Phase `json:"phase1,omitzero"`
+	Phase2 ike.Phase `json:"phase2,omitzero"`
 }
+
+// Profile types.
+const (
+	TypeSSL   = ""
+	TypeIPsec = "ipsec"
+)
 
 // Config is the whole file.
 type Config struct {
@@ -87,6 +102,27 @@ func (p *Profile) Validate() error {
 	}
 	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
 		return errors.New("invalid port")
+	}
+	switch p.Type {
+	case TypeSSL:
+		if p.PSK != "" || p.LocalID != "" || p.Phase1 != (ike.Phase{}) || p.Phase2 != (ike.Phase{}) {
+			return errors.New("psk, localId, phase1 and phase2 are for IPsec profiles only")
+		}
+	case TypeIPsec:
+		if p.Realm != "" || p.TrustedCert != "" {
+			return errors.New("realm and trustedCert are for SSL-VPN profiles only")
+		}
+		if p.PSK == "" || len(p.PSK) > 4096 {
+			return errors.New("an IPsec profile needs a pre-shared key")
+		}
+		if len(p.LocalID) > 128 || strings.ContainsAny(p.LocalID, "\x00\r\n") {
+			return errors.New("invalid local ID")
+		}
+		if err := errors.Join(p.Phase1.Validate(1), p.Phase2.Validate(2)); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unknown profile type %q", p.Type)
 	}
 	if len(p.Realm) > 64 || strings.ContainsAny(p.Realm, "/\\ ?&#") {
 		return errors.New("invalid realm")

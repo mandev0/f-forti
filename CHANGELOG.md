@@ -4,6 +4,16 @@ All notable changes to FVPN are listed here. Versions follow
 [Semantic Versioning](https://semver.org/); before 1.0, minor versions may
 include breaking changes.
 
+## Unreleased
+
+### Added
+
+- IPsec (IKEv2) connections: pre-shared key, username and password (EAP),
+  MFA push, split tunnel. Choose the connection type in the profile. The
+  algorithms are negotiated with the gateway, or set under **Advanced
+  settings** (encryption, authentication, DH group and key life for phase 1
+  and phase 2).
+
 ## 0.9.5 (2026-11-25)
 
 ### Added

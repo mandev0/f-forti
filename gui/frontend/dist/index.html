@@ -146,7 +146,7 @@
               <img class="logo-mark" src="logo.svg" alt="">
               <span class="logo-text">FVPN</span>
             </div>
-            <p class="help">FortiGate SSL-VPN client</p>
+            <p class="help">FortiGate VPN client</p>
             <p id="aboutVersion" class="help mono"></p>
           </div>
         </section>
@@ -232,21 +232,79 @@
     <button class="dlg-close" data-close aria-label="Close"><svg class="ic16"><use href="#i-x"/></svg></button>
     <div class="dlg-body">
       <h2 id="pTitle" class="dlg-title">Add profile</h2>
-      <p class="dlg-desc">Connection details of the FortiGate SSL-VPN gateway.</p>
+      <p class="dlg-desc">Connection details of the FortiGate gateway.</p>
       <div class="fields">
         <div class="field">
           <label class="label" for="pName">Name</label>
           <input id="pName" class="input" maxlength="64" spellcheck="false" placeholder="Work">
         </div>
+        <div class="field" role="radiogroup" aria-labelledby="pTypeLabel">
+          <span id="pTypeLabel" class="label">Connection type</span>
+          <div class="type-radios">
+            <label class="check"><input type="radio" name="pType" value="" checked><span>SSL-VPN</span></label>
+            <label class="check"><input type="radio" name="pType" value="ipsec"><span>IPsec (IKEv2)</span></label>
+          </div>
+        </div>
         <div class="field">
           <label class="label" for="pServer">Server</label>
           <input id="pServer" class="input" maxlength="255" spellcheck="false" placeholder="vpn.example.com:10443">
         </div>
-        <div class="field">
+        <div id="pskField" class="field" hidden>
+          <label class="label" for="pPSK">Pre-shared key</label>
+          <input id="pPSK" class="input" type="password" autocomplete="off" maxlength="256">
+        </div>
+        <div id="localIdField" class="field" hidden>
+          <label class="label" for="pLocalId">Local ID <span class="opt">(optional)</span></label>
+          <input id="pLocalId" class="input" maxlength="128" spellcheck="false">
+        </div>
+        <div id="advField" class="field" hidden>
+          <button id="advBtn" class="adv-btn" type="button" aria-expanded="false" aria-controls="advBox"><svg class="ic14"><use href="#i-chevron-down"/></svg><span>Advanced settings</span></button>
+          <div id="advBox" class="op-fields" hidden>
+            <div class="adv-title">Phase 1</div>
+            <div class="op-grid">
+              <div class="field">
+                <label class="label" for="p1Enc">Encryption</label>
+                <select id="p1Enc" class="input"><option value="">Automatic</option><option value="aes256gcm">AES256-GCM</option><option value="aes128gcm">AES128-GCM</option><option value="chacha20poly1305">ChaCha20-Poly1305</option><option value="aes256">AES256</option><option value="aes192">AES192</option><option value="aes128">AES128</option></select>
+              </div>
+              <div class="field">
+                <label class="label" for="p1Hash">Authentication</label>
+                <select id="p1Hash" class="input"><option value="">Automatic</option><option value="sha256">SHA256</option><option value="sha384">SHA384</option><option value="sha512">SHA512</option><option value="sha1">SHA1 (weak)</option></select>
+              </div>
+              <div class="field">
+                <label class="label" for="p1DH">DH group</label>
+                <select id="p1DH" class="input"><option value="">Automatic</option><option value="14">14</option><option value="15">15</option><option value="16">16</option><option value="17">17</option><option value="18">18</option><option value="19">19</option><option value="20">20</option><option value="21">21</option><option value="31">31</option><option value="5">5 (weak)</option></select>
+              </div>
+              <div class="field">
+                <label class="label" for="p1Life">Key life <span class="opt">(seconds)</span></label>
+                <input id="p1Life" class="input" inputmode="numeric" maxlength="6" placeholder="86400">
+              </div>
+            </div>
+            <div class="adv-title">Phase 2</div>
+            <div class="op-grid">
+              <div class="field">
+                <label class="label" for="p2Enc">Encryption</label>
+                <select id="p2Enc" class="input"><option value="">Automatic</option><option value="aes256gcm">AES256-GCM</option><option value="aes128gcm">AES128-GCM</option><option value="chacha20poly1305">ChaCha20-Poly1305</option><option value="aes256">AES256</option><option value="aes192">AES192</option><option value="aes128">AES128</option></select>
+              </div>
+              <div class="field">
+                <label class="label" for="p2Hash">Authentication</label>
+                <select id="p2Hash" class="input"><option value="">Automatic</option><option value="sha256">SHA256</option><option value="sha384">SHA384</option><option value="sha512">SHA512</option><option value="sha1">SHA1 (weak)</option></select>
+              </div>
+              <div class="field">
+                <label class="label" for="p2DH">DH group (PFS)</label>
+                <select id="p2DH" class="input"><option value="">Automatic</option><option value="none">Off</option><option value="14">14</option><option value="15">15</option><option value="16">16</option><option value="17">17</option><option value="18">18</option><option value="19">19</option><option value="20">20</option><option value="21">21</option><option value="31">31</option><option value="5">5 (weak)</option></select>
+              </div>
+              <div class="field">
+                <label class="label" for="p2Life">Key life <span class="opt">(seconds)</span></label>
+                <input id="p2Life" class="input" inputmode="numeric" maxlength="6" placeholder="43200">
+              </div>
+            </div>
+          </div>
+        </div>
+        <div id="realmField" class="field">
           <label class="label" for="pRealm">Realm <span class="opt">(optional)</span></label>
           <input id="pRealm" class="input" maxlength="64" spellcheck="false">
         </div>
-        <div class="field">
+        <div id="certField" class="field">
           <div class="label">Server certificate</div>
           <div class="cert-row">
             <span id="certState" class="help"></span>
@@ -282,7 +340,7 @@
                 <input id="opAccount" class="input" maxlength="128" spellcheck="false" placeholder="my.1password.com">
               </div>
             </div>
-            <div class="field" role="radiogroup" aria-labelledby="opOtpLabel">
+            <div id="opOtpGroup" class="field" role="radiogroup" aria-labelledby="opOtpLabel">
               <span id="opOtpLabel" class="label">One-time password</span>
               <div class="op-radios">
                 <label class="check"><input type="radio" name="opOtpMode" value="item" checked><span>From the same item</span></label>

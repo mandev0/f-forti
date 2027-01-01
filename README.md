@@ -1,11 +1,12 @@
 # FVPN
 
-An unofficial FortiGate SSL-VPN client for Windows, written in Go.
+An unofficial FortiGate VPN client (SSL-VPN and IPsec) for Windows, written in Go.
 
 FVPN signs in to a FortiGate SSL-VPN gateway (username, password and a second
 factor), then brings the tunnel up on a Wintun adapter. Daily use needs no
 administrator rights. A small Windows service owns the adapter, routes and
-DNS, and the tray app talks to it over a locked-down named pipe.
+DNS, and the tray app talks to it over a locked-down named pipe. IPsec
+(IKEv2) gateways work the same way, with a pre-shared key in the profile.
 
 > **Status: early (0.9.x).** FVPN has been tested against only one gateway so
 > far. Check [what is supported](#what-is-supported) before you install it.
@@ -29,7 +30,9 @@ FVPN is not affiliated with or endorsed by Fortinet, Inc.
 | Client certificate authentication | Not supported yet |
 | Host check / FortiClient EMS compliance | Not supported |
 | IPv6 inside the tunnel | Not supported (IPv4 only) |
-| IPsec / IKEv2 | Not supported. Note: FortiOS 7.6.3 and later removed SSL-VPN tunnel mode. |
+| IPsec: IKEv2 with a pre-shared key, EAP username/password sign-in (MSCHAPv2) and MFA push, mode config, split tunnel | Supported over UDP |
+| IPsec algorithms: AES-GCM, AES-CBC, ChaCha20-Poly1305; SHA-1 and SHA-2; DH groups 5, 14-21 and 31 | Supported, chosen automatically or set in the profile |
+| IPsec: IKEv1, gateway certificates, SAML, typed verification codes, IPsec over TCP | Not supported yet |
 | Windows 10/11 x64 | Supported |
 | Windows on ARM | Not supported yet |
 
@@ -47,6 +50,12 @@ FVPN is not affiliated with or endorsed by Fortinet, Inc.
    - the gateway address, for example `vpn.example.com:10443` (the same
      address you would use in FortiClient),
    - the realm, only if your administrator gave you one.
+
+   For an IPsec gateway choose **IPsec (IKEv2)** and enter the pre-shared key
+   (and the local ID, only if your administrator gave you one) instead of the
+   realm and certificate. Skip the certificate check below. The encryption
+   settings are negotiated with the gateway; to fix them, open **Advanced
+   settings**.
 
    Click **Check** to look at the server certificate. If Windows does not
    trust it (common for company gateways), compare the fingerprint with the
@@ -124,6 +133,18 @@ fvpn-svc lock-profiles on
 fvpn-svc show
 ```
 
+For IPsec, add `-type ipsec`; the command asks for the pre-shared key
+(the service must be running, because it encrypts the key):
+
+```bat
+fvpn-svc profile-add -type ipsec -id office -name "Office" -server vpn.example.com
+```
+
+The algorithms are negotiated automatically. To fix them, add for example
+`-phase1 aes256/sha256/21/86400 -phase2 aes256/sha256/21/43200` (encryption,
+hash, DH group, key life in seconds). Each part can be a comma-separated list
+or `auto`; a phase 2 group of `none` turns PFS off.
+
 `profile-add` also takes `-realm` and `-allowed-networks CIDR,...`, which
 limits the routes accepted from the gateway. Configuration and logs live in
 `%ProgramData%\FVPN` and are kept across upgrades and uninstalls.
@@ -143,6 +164,10 @@ described in [CONTRIBUTING.md](CONTRIBUTING.md).
 ## Security
 
 - Passwords are never stored. Every connection signs in again from scratch.
+- IPsec pre-shared keys are stored encrypted (Windows DPAPI, bound to the
+  service's LocalSystem account) in a folder that only administrators can
+  read. The app can replace a key but never read it. An administrator of the
+  PC can still get at it, so use a long random key.
 - The service only accepts pipe clients listed in its configuration.
 - Binaries are built in GitHub Actions from this repository. They are not
   packed (no UPX), and symbols are kept, which helps antivirus heuristics.

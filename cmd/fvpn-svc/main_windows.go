@@ -31,12 +31,17 @@ import (
 	"f-forti/internal/engine"
 	"f-forti/internal/ipc"
 	"f-forti/internal/logring"
+	"f-forti/internal/secret"
 	"f-forti/internal/winnet"
 )
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: fvpn-svc <command>
   profile-add -id ID -name NAME -server HOST:PORT [-realm R] [-trusted-cert SHA256] [-allowed-networks CIDR,...]
+  profile-add -type ipsec -id ID -name NAME -server HOST[:PORT] [-local-id ID] [-allowed-networks CIDR,...]
+                 [-phase1 ENC/HASH/DH[/SECONDS]] [-phase2 ...]   (default: automatic)
+                               (asks for the pre-shared key, or reads it from stdin if piped;
+                               the service must be running)
   profile-remove -id ID
   allow-user USER | deny-user USER
   lock-profiles on|off         disable/enable profile editing in the app
@@ -107,6 +112,9 @@ func serve(ctx context.Context, asService bool, log *logring.Log) error {
 		Save:    func(c *config.Config) error { return config.Save(cfgPath, c) },
 		Logf:    log.Printf,
 		Echo:    30 * time.Second,
+
+		Protect:   secret.Protect,
+		Unprotect: secret.Unprotect,
 	})
 	handler := func(r ipc.Request) ipc.Response {
 		if r.Op == ipc.OpLogs {
@@ -149,6 +157,9 @@ func serve(ctx context.Context, asService bool, log *logring.Log) error {
 					if r.Op != ipc.OpStatus && r.Op != ipc.OpLogs {
 						log.Printf("request: %s (sid %s)", r.Op, sid)
 					}
+					if r.Op == ipc.OpProtect {
+						return protect(r.Secret, sid, elevated)
+					}
 					return handler(r)
 				})
 			}()
@@ -161,6 +172,18 @@ func serve(ctx context.Context, asService bool, log *logring.Log) error {
 	nw.Down()
 	log.Printf("service stopped")
 	return nil
+}
+
+// protect encrypts a pre-shared key under the service's own account.
+func protect(psk, sid string, elevated bool) ipc.Response {
+	if !elevated && sid != "S-1-5-18" {
+		return ipc.Response{Error: "only an administrator may do this"}
+	}
+	blob, err := secret.Protect(psk)
+	if err != nil {
+		return ipc.Response{Error: "cannot encrypt the pre-shared key: " + err.Error()}
+	}
+	return ipc.Response{OK: true, Blob: blob}
 }
 
 type service struct{}
